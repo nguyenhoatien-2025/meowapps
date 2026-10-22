@@ -16,11 +16,19 @@ export class MeowBackend {
   static #publicPrefix = '/api/public/'
   static #webhookPrefix = '/api/webhooks/'
   static #proxyPrefix = '/api/proxy/'
+  static #checkoutPrefix = '/api/checkout/'
   static #firestorePrefix = '/google.firestore.'
   static #bearerPattern = /^Bearer /
   static #basicPattern = /^Basic /
   static #shopPattern = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/
   static #retryHeader = 'X-Shopify-Retry-Invalid-Session-Request'
+  static #corsHeaders = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    'Access-Control-Allow-Headers': 'authorization,content-type',
+    'Access-Control-Max-Age': '3600',
+  }
+  static #customerPrefix = 'gid://shopify/Customer/'
   static #clockSkew = 10
   static #secondMillis = 1000
   static #refreshMargin = 300_000
@@ -68,7 +76,7 @@ export class MeowBackend {
   }
   static #signingKey = null
 
-  static createFunctions(appRoutes = {}, { secretNames = [] } = {}) {
+  static createFunctions(appRoutes = {}, { secretNames = [], functionRegion } = {}) {
     const allRoutes = {
       [MeowBackend.#authRoute]: MeowBackend.#exchangeToken,
       [MeowBackend.#identityRoute]: MeowBackend.#saveIdentity,
@@ -76,19 +84,22 @@ export class MeowBackend {
     }
     return {
       handleApi: onRequest(
-        { secrets: [...MeowBackend.#secretNames, ...secretNames] },
+        { ...(functionRegion && { region: functionRegion }), secrets: [...MeowBackend.#secretNames, ...secretNames] },
         (httpRequest, httpResponse) => MeowBackend.#handleRequest(allRoutes, httpRequest, httpResponse),
       ),
       proxyEmulator: onRequest(MeowBackend.#proxyRequest),
       handleIdentity: onRequest(
-        { secrets: MeowBackend.#secretNames, minInstances: MeowBackend.#warmInstances },
+        { ...(functionRegion && { region: functionRegion }), secrets: MeowBackend.#secretNames, minInstances: MeowBackend.#warmInstances },
         (httpRequest, httpResponse) => MeowBackend.#handleRequest(MeowBackend.#identityRoutes, httpRequest, httpResponse),
       ),
     }
   }
 
-  static createSchedule(scheduleText, scheduleTask, { secretNames = [], timeZone } = {}) {
-    return onSchedule({ schedule: scheduleText, timeZone, secrets: [...MeowBackend.#secretNames, ...secretNames] }, scheduleTask)
+  static createSchedule(scheduleText, scheduleTask, { secretNames = [], timeZone, functionRegion } = {}) {
+    return onSchedule(
+      { schedule: scheduleText, timeZone, ...(functionRegion && { region: functionRegion }), secrets: [...MeowBackend.#secretNames, ...secretNames] },
+      scheduleTask,
+    )
   }
 
   static async getPlan(shopId) {
@@ -251,6 +262,10 @@ export class MeowBackend {
   }
 
   static async #handleRequest(allRoutes, httpRequest, httpResponse) {
+    if (httpRequest.path.startsWith(MeowBackend.#checkoutPrefix)) {
+      httpResponse.set(MeowBackend.#corsHeaders)
+      if (httpRequest.method === 'OPTIONS') return httpResponse.status(204).end()
+    }
     if (!Object.hasOwn(allRoutes, httpRequest.path)) return httpResponse.status(404).json({ errorMessage: 'not found' })
     const routeContext = MeowBackend.#verifyRequest(httpRequest)
     if (!routeContext) return httpResponse.set(MeowBackend.#retryHeader, '1').status(401).json({ errorMessage: 'unauthorized' })
@@ -363,6 +378,9 @@ export class MeowBackend {
     if (httpRequest.path.startsWith(MeowBackend.#publicPrefix)) return {}
     if (httpRequest.path.startsWith(MeowBackend.#webhookPrefix)) return MeowBackend.#verifyWebhook(httpRequest)
     if (httpRequest.path.startsWith(MeowBackend.#proxyPrefix)) return MeowBackend.#verifyProxy(httpRequest)
+    if (httpRequest.path.startsWith(MeowBackend.#checkoutPrefix)) {
+      return MeowBackend.#verifyCheckout(httpRequest.get('authorization')?.replace(MeowBackend.#bearerPattern, ''))
+    }
     return MeowBackend.#verifySession(httpRequest.get('authorization')?.replace(MeowBackend.#bearerPattern, ''))
   }
 
@@ -413,16 +431,33 @@ export class MeowBackend {
     return matchFlag ? { shopId: proxyParams.shop, customerId: proxyParams.logged_in_customer_id || null } : null
   }
 
+  static #verifyCheckout(sessionToken = '') {
+    const [tokenHeader, tokenBody, tokenSignature] = sessionToken.split('.')
+    if (!MeowBackend.#compareSignature(tokenSignature, MeowBackend.#signText(`${tokenHeader}.${tokenBody}`, 'base64url'))) return null
+    const sessionPayload = JSON.parse(Buffer.from(tokenBody, 'base64url'))
+    const shopId = MeowBackend.#readHost(sessionPayload.dest)
+    const currentTime = Date.now() / MeowBackend.#secondMillis
+    const validFlag = MeowBackend.#shopPattern.test(shopId ?? '')
+      && sessionPayload.aud === process.env.SHOPIFY_API_KEY
+      && sessionPayload.exp + MeowBackend.#clockSkew > currentTime
+      && (sessionPayload.nbf ?? 0) - MeowBackend.#clockSkew < currentTime
+    if (!validFlag) return null
+    const customerClaim = sessionPayload.sub
+    const customerId = typeof customerClaim === 'string' && customerClaim.startsWith(MeowBackend.#customerPrefix) ? customerClaim : null
+    return { shopId, customerId, sessionPayload }
+  }
+
   static #verifySession(sessionToken = '') {
     const [tokenHeader, tokenBody, tokenSignature] = sessionToken.split('.')
     if (!MeowBackend.#compareSignature(tokenSignature, MeowBackend.#signText(`${tokenHeader}.${tokenBody}`, 'base64url'))) return null
     const sessionPayload = JSON.parse(Buffer.from(tokenBody, 'base64url'))
-    const shopId = new URL(sessionPayload.dest).hostname
+    const shopId = MeowBackend.#readHost(sessionPayload.dest)
     const currentTime = Date.now() / MeowBackend.#secondMillis
-    const validFlag = sessionPayload.aud === process.env.SHOPIFY_API_KEY
+    const validFlag = shopId !== null
+      && sessionPayload.aud === process.env.SHOPIFY_API_KEY
       && sessionPayload.exp + MeowBackend.#clockSkew > currentTime
       && (sessionPayload.nbf ?? 0) - MeowBackend.#clockSkew < currentTime
-      && new URL(sessionPayload.iss).hostname === shopId
+      && MeowBackend.#readHost(sessionPayload.iss) === shopId
     return validFlag ? { shopId, sessionPayload, sessionToken } : null
   }
 
@@ -556,5 +591,11 @@ export class MeowBackend {
 
   static #signText(signedText, textEncoding) {
     return createHmac('sha256', process.env.SHOPIFY_API_SECRET).update(signedText).digest(textEncoding)
+  }
+
+  static #readHost(hostText) {
+    if (typeof hostText !== 'string' || hostText === '') return null
+    if (!hostText.includes('://')) return hostText
+    return URL.canParse(hostText) ? new URL(hostText).hostname : null
   }
 }

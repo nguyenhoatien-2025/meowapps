@@ -22,8 +22,8 @@ The examples come from meowengage, an app that sends Zalo messages for Shopify o
 
 | Member | What it does |
 | --- | --- |
-| `createFunctions(appRoutes, { secretNames })` | returns `{ handleApi, proxyEmulator, handleIdentity }` with the built-in routes and yours |
-| `createSchedule(scheduleText, scheduleTask, { secretNames, timeZone })` | returns a function that runs on a schedule |
+| `createFunctions(appRoutes, { secretNames, functionRegion })` | returns `{ handleApi, proxyEmulator, handleIdentity }` with the built-in routes and yours, in the region `functionRegion` when set |
+| `createSchedule(scheduleText, scheduleTask, { secretNames, timeZone, functionRegion })` | returns a function that runs on a schedule |
 | `appDatabase` | the Firestore of the app, through the Admin SDK |
 | `queryAdmin(shopId, adminQuery, queryVariables)` | calls the Admin GraphQL API with the offline token of the shop |
 | `getPlan(shopId)` | returns the plan name, or `null` |
@@ -66,10 +66,13 @@ The path decides how meowapps checks the request and what `routeContext` holds.
 | `/api/public/…` | nothing | `{}` |
 | `/api/webhooks/…` | the Shopify webhook signature | `{ shopId }` |
 | `/api/proxy/…` | the app proxy signature | `{ shopId, customerId }` |
+| `/api/checkout/…` | the session token of a checkout UI extension | `{ shopId, customerId, sessionPayload }` |
 | any other `/api/…` | the session token of the admin page | `{ shopId, sessionPayload, sessionToken }` |
 
 - meowapps adds `/api/auth` and `/api/identity` to `handleApi`.
 - `handleIdentity` serves the routes under `/api/public/identity`, as in [Customer login](customer-login.md).
+- A checkout UI extension sends its session token as `Authorization: Bearer`. `customerId` is the customer gid from the token, or `null` when the buyer isn't signed in.
+- meowapps answers `OPTIONS` on `/api/checkout/…` itself and puts `Access-Control-Allow-Origin: *` on every response there, which checkout extensions require.
 - A path with no route answers 404, and a request that fails its check answers 401.
 - A route that sends nothing answers 200.
 
