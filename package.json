@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tien200996/meowapps.git"
+    "url": "git+https://github.com/nguyenhoatien-2025/meowapps.git"
   },
   "bin": {
     "meowapps": "bin/meow-cli.js"
